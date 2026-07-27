@@ -1,0 +1,469 @@
+import process from 'node:process'
+import type { Nuxt, NuxtConfig, ViteConfig as NuxtViteConfig } from '@nuxt/schema'
+import type { UserWorkspaceConfig, InlineConfig as VitestConfig } from 'vitest/node'
+import type { TestProjectInlineConfiguration } from 'vitest/config'
+import { setupDotenv } from 'c12'
+import type { DotenvOptions } from 'c12'
+import type { defineConfig, UserConfigFnPromise, UserConfig as ViteUserConfig } from 'vite'
+import type { DateString } from 'compatx'
+import { createDefu, defu } from 'defu'
+import { createResolver, findPath } from '@nuxt/kit'
+import { resolveModulePath } from 'exsolve'
+import { getPackageInfoSync } from 'local-pkg'
+
+import { applyEnv, loadKit } from './utils.ts'
+import { NuxtVitestEnvironmentOptionsPlugin } from './module/plugins/options.ts'
+
+interface GetVitestConfigOptions {
+  nuxt: Nuxt
+  viteConfig: NuxtViteConfig
+}
+
+interface LoadNuxtOptions {
+  dotenv?: Partial<DotenvOptions>
+  overrides?: Partial<NuxtConfig>
+}
+
+// https://github.com/nuxt/framework/issues/6496
+async function startNuxtAndGetViteConfig(rootDir = process.cwd(), options: LoadNuxtOptions = {}) {
+  const { buildNuxt, loadNuxt } = await loadKit(rootDir)
+  const nuxt = await loadNuxt({
+    cwd: rootDir,
+    // https://github.com/nuxt/nuxt/blob/d52a4fdd7ad5feb035dcf3f56c3b2d0ab059b1d4/packages/kit/src/loader/nuxt.ts#L24
+    dev: options.overrides?.dev ?? false,
+    dotenv: defu(options.dotenv, {
+      cwd: rootDir,
+      fileName: '.env.test',
+    }),
+    defaults: {
+      // suppress compatibility date warning for runtime environment tests
+      compatibilityDate: '2024-04-03' as DateString,
+    },
+    overrides: defu(
+      {
+        appId: 'nuxt-app',
+        buildId: 'test',
+        ssr: false,
+        test: true,
+        modules: ['@nuxt/test-utils/module'],
+      },
+      options.overrides,
+    ),
+  })
+
+  if (
+    !nuxt.options._installedModules.find(i => i?.meta?.name === '@nuxt/test-utils')
+  ) {
+    throw new Error(
+      'Failed to load `@nuxt/test-utils/module`. You may need to add it to your nuxt.config.',
+    )
+  }
+
+  const promise = new Promise<GetVitestConfigOptions>((resolve, reject) => {
+    nuxt.hook('vite:configResolved', (viteConfig, { isClient }) => {
+      if (isClient) {
+        resolve({ nuxt, viteConfig })
+        throw new Error('_stop_')
+      }
+    })
+    buildNuxt(nuxt).catch((err) => {
+      if (!err.toString().includes('_stop_')) {
+        reject(err)
+      }
+    })
+  }).finally(() => nuxt.close())
+
+  return promise
+}
+
+const excludedPlugins = [
+  'nuxt:import-protection',
+  'nuxt:import-conditions',
+  'nuxt:devtools:rpc',
+  'nuxt:devtools:config-retriever',
+  'vite-plugin-checker',
+  'vite-plugin-inspect',
+  'vite-plugin-vue-tracer',
+]
+
+export async function getVitestConfigFromNuxt(
+  options?: GetVitestConfigOptions,
+  loadNuxtOptions: LoadNuxtOptions = {},
+): Promise<ViteUserConfig & { test: VitestConfig }> {
+  const { rootDir = process.cwd(), ..._overrides } = loadNuxtOptions.overrides || {}
+
+  if (!options) {
+    options = await startNuxtAndGetViteConfig(rootDir, {
+      dotenv: loadNuxtOptions.dotenv,
+      overrides: {
+        test: true,
+        ..._overrides,
+      },
+    })
+  }
+
+  // do not override vitest root
+  delete options.viteConfig.root
+
+  options.viteConfig.plugins = (options.viteConfig.plugins || []).filter(p => !p || !('name' in p) || !excludedPlugins.includes(p.name))
+
+  // resolve nitro/h3 version (to support nitro v3)
+  const nuxtServerIntegration = getPackageInfoSync('@nuxt/nitro-server', {
+    paths: [options.nuxt.options.appDir],
+  })
+
+  let nitroPath: string | undefined
+  for (const nitroCandidate of [
+    ...nuxtServerIntegration?.packageJson.dependencies?.nitro
+      ? ['nitro', 'nitro-nightly']
+      : ['nitropack', 'nitropack-nightly'],
+  ]) {
+    nitroPath = resolveModulePath(nitroCandidate, { from: nuxtServerIntegration?.rootPath || options.nuxt.options.appDir, try: true })
+    if (nitroPath) {
+      break
+    }
+  }
+
+  const projectH3Path = resolveModulePath('h3/package.json', { from: rootDir, try: true })
+  const projectH3Info = projectH3Path ? getPackageInfoSync('h3', { paths: [projectH3Path] }) : undefined
+
+  const h3Info = projectH3Info || getPackageInfoSync('h3', {
+    paths: nitroPath ? [nitroPath] : options.nuxt.options.modulesDir,
+  })
+
+  const resolver = createResolver(import.meta.url)
+  const resolvedConfig = defu(
+    // overrides
+    {
+      define: {
+        'process.env.NODE_ENV': '"test"',
+        '__NUXT_VITEST_RESOLVED__': 'true',
+      },
+      resolve: {
+        alias: {
+          '@vue/devtools-kit': resolver.resolve('./runtime/mocks/vue-devtools'),
+          '@vue/devtools-core': resolver.resolve('./runtime/mocks/vue-devtools'),
+        },
+      },
+      optimizeDeps: {
+        noDiscovery: true,
+      },
+      test: {
+        environmentOptions: {
+          nuxtRuntimeConfig: applyEnv(structuredClone(options.nuxt.options.runtimeConfig), {
+            prefix: 'NUXT_',
+            env: await setupDotenv(defu(loadNuxtOptions.dotenv, {
+              cwd: rootDir,
+              fileName: '.env.test',
+            })),
+          }),
+          nuxtRouteRules: defu(
+            {},
+            options.nuxt.options.routeRules,
+            options.nuxt.options.nitro?.routeRules,
+          ),
+          nuxtAppConfig: {
+            rootAttrs: options.nuxt.options.app.rootAttrs,
+            rootTag: options.nuxt.options.app.rootTag,
+            teleportAttrs: options.nuxt.options.app.teleportAttrs,
+            teleportTag: options.nuxt.options.app.teleportTag,
+          },
+        } satisfies Omit<NuxtEnvironmentResolvedOptions, 'nuxt'>,
+        server: {
+          deps: {
+            inline: [
+              // vite-node defaults
+              /\/node_modules\/(.*\/)?(nuxt|nuxt3|nuxt-nightly)\//,
+              /^#/,
+              // additional deps
+              '@nuxt/test-utils',
+              '@nuxt/test-utils-nightly',
+              '@nuxt/test-utils-edge',
+              'vitest-environment-nuxt',
+              ...(options.nuxt.options.build.transpile.filter(
+                r => typeof r === 'string' || r instanceof RegExp,
+              ) as Array<string | RegExp>),
+            ],
+          },
+        },
+        deps: {
+          optimizer: {
+            client: {
+              enabled: false,
+            },
+          },
+        },
+      } satisfies VitestConfig,
+    },
+    {
+      server: { middlewareMode: false },
+      plugins: [
+        {
+          // TODO: prefix with 'nuxt:test-utils:' in next major version
+          name: 'disable-auto-execute',
+          enforce: 'pre',
+          transform(code, id) {
+            if (id.match(/nuxt(3|-nightly)?\/.*\/entry\./)) {
+              return code.replace(
+                /(?<!vueAppPromise = )entry\(\)/,
+                'Promise.resolve()',
+              )
+            }
+          },
+        },
+        {
+          name: 'nuxt:test-utils:browser-conditions',
+          enforce: 'pre',
+          config() {
+            return {
+              resolve: {
+                conditions: ['web', 'import', 'module', 'default'],
+              },
+            }
+          },
+          configResolved(config) {
+            // https://github.com/nuxt/test-utils/issues/1635
+            if (config.ssr.resolve?.conditions) {
+              config.ssr.resolve.conditions = config.ssr.resolve.conditions.filter(x => x !== 'import')
+            }
+          },
+        },
+      ],
+    } satisfies ViteUserConfig,
+    // resolved vite config
+    options.viteConfig,
+    // (overrideable) defaults
+    {
+      test: {
+        environmentOptions: {
+          nuxt: {
+            rootId: options.nuxt.options.app.rootAttrs?.id || undefined,
+            h3Version: h3Info?.version?.startsWith('2.') ? 2 : 1,
+            mock: {
+              intersectionObserver: true,
+              indexedDb: false,
+            },
+          },
+        } satisfies NuxtEnvironmentResolvedOptions,
+      } satisfies VitestConfig,
+    },
+  ) as ViteUserConfig & { test: VitestConfig }
+
+  // TODO: fix this by separating nuxt/node vitest configs
+  // typescript currently checks this to determine if it can access the filesystem: https://github.com/microsoft/TypeScript/blob/d4fbc9b57d9aa7d02faac9b1e9bb7b37c687f6e9/src/compiler/core.ts#L2738-L2749
+  delete resolvedConfig.define!['process.browser']
+
+  // Remove built-in Nuxt logger: https://github.com/vitest-dev/vitest/issues/5211
+  delete resolvedConfig.customLogger
+
+  // Remove SSR config to prevent conflicts with Vitest's client-side test environment
+  delete resolvedConfig.ssr
+
+  if (!Array.isArray(resolvedConfig.test.setupFiles)) {
+    resolvedConfig.test.setupFiles = [resolvedConfig.test.setupFiles].filter(Boolean) as string[]
+  }
+
+  const entryPath = resolver.resolve('./runtime/entry')
+  resolvedConfig.test.setupFiles.unshift(await findPath(entryPath) ?? entryPath)
+
+  return resolvedConfig
+}
+
+export async function defineVitestProject(config: TestProjectInlineConfiguration): Promise<TestProjectInlineConfiguration> {
+  const resolvedConfig = await resolveConfig<TestProjectInlineConfiguration>(
+    defu({ test: { environment: 'nuxt' } }, config),
+  )
+
+  return resolvedConfig
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const defineViteConfig: typeof defineConfig = (config: any) => config
+
+export function defineVitestConfig(config: ViteUserConfig & { test?: VitestConfig } = {}): UserConfigFnPromise {
+  return defineViteConfig(async () => {
+    const resolvedConfig = await resolveConfig(config)
+
+    if (resolvedConfig.test.browser?.enabled) {
+      return resolvedConfig
+    }
+
+    if ('workspace' in resolvedConfig.test || 'projects' in resolvedConfig.test) {
+      throw new Error(
+        'The `projects` option is not supported with `defineVitestConfig`. Instead, use `defineVitestProject` to define each workspace project that uses the Nuxt environment.',
+      )
+    }
+
+    const defaultEnvironment = resolvedConfig.test.environment || 'node'
+    if (defaultEnvironment !== 'nuxt') {
+      const merge = createDefu((obj, key, value) => {
+        if (Array.isArray(value) && Array.isArray(obj[key])) {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          ;(obj[key] as any) = [...new Set([...value, ...obj[key]])]
+          return true
+        }
+      })
+
+      const nuxtProject = merge({
+        ...resolvedConfig,
+        test: {
+          ...resolvedConfig.test,
+          name: 'nuxt',
+          environment: 'nuxt',
+          include: [] as string[],
+        },
+      }, resolvedConfig)
+
+      nuxtProject.test.include = [
+        '**/*.nuxt.{test,spec}.{js,mjs,cjs,ts,mts,cts,jsx,tsx}',
+        '{test,tests}/nuxt/**.*',
+      ]
+
+      const defaultProject = merge({
+        ...resolvedConfig,
+        test: {
+          ...resolvedConfig.test,
+          name: defaultEnvironment,
+          environment: defaultEnvironment,
+          exclude: [
+            '**/node_modules/**',
+            '**/dist/**',
+            '**/cypress/**',
+            '**/.{idea,git,cache,output,temp}/**',
+            '**/{karma,rollup,webpack,vite,vitest,jest,ava,babel,nyc,cypress,tsup,build,eslint,prettier}.config.*',
+            './**/*.nuxt.{test,spec}.{js,mjs,cjs,ts,mts,cts,jsx,tsx}',
+            './{test,tests}/nuxt/**.*',
+          ],
+        },
+      }, resolvedConfig)
+
+      delete resolvedConfig.test.name
+      delete resolvedConfig.test.environment
+      delete resolvedConfig.test.include
+      delete resolvedConfig.test.exclude
+
+      resolvedConfig.test.projects = [nuxtProject, defaultProject]
+    }
+
+    return resolvedConfig
+  })
+}
+
+function isCoverageEnabled(config: ViteUserConfig & { test?: VitestConfig } | UserWorkspaceConfig): boolean {
+  if (config.test && 'coverage' in config.test && config.test.coverage?.enabled) {
+    return true
+  }
+  // vitest CLI `--coverage` / `--coverage.enabled`
+  return process.argv.some(arg => arg === '--coverage' || arg === '--coverage.enabled' || arg === '--coverage=true' || arg === '--coverage.enabled=true')
+}
+
+async function resolveConfig<T extends ViteUserConfig & { test?: VitestConfig } | UserWorkspaceConfig>(config: T) {
+  const overrides = config.test?.environmentOptions?.nuxt?.overrides || {}
+  overrides.rootDir = config.test?.environmentOptions?.nuxt?.rootDir
+
+  // enable client-side sourcemaps when running with coverage
+  if (isCoverageEnabled(config)) {
+    if (overrides.sourcemap === undefined) {
+      overrides.sourcemap = { client: true }
+    }
+    else if (typeof overrides.sourcemap === 'object' && overrides.sourcemap.client === undefined) {
+      overrides.sourcemap.client = true
+    }
+  }
+
+  if (config.test?.setupFiles && !Array.isArray(config.test.setupFiles)) {
+    config.test.setupFiles = [config.test.setupFiles].filter(Boolean) as string[]
+  }
+
+  const resolvedConfig = defu(
+    config satisfies T,
+    await getVitestConfigFromNuxt(undefined, {
+      dotenv: config.test?.environmentOptions?.nuxt?.dotenv,
+      overrides: structuredClone(overrides),
+    }) satisfies ViteUserConfig & { test: NonNullable<T['test']> },
+  ) as T & { test: NonNullable<T['test']> }
+
+  resolvedConfig.plugins!.push(NuxtVitestEnvironmentOptionsPlugin(resolvedConfig.test.environmentOptions))
+
+  if (resolvedConfig.test.browser?.enabled) {
+    resolvedConfig.plugins!.push({
+      name: 'nuxt:test-utils:browser-client-environment',
+      configEnvironment(name) {
+        if (name === 'client') {
+          return {
+            dev: {
+              moduleRunnerTransform: false,
+            },
+          }
+        }
+      },
+    })
+
+    if (resolvedConfig.test.environment === 'nuxt') {
+      resolvedConfig.test.setupFiles = Array.isArray(resolvedConfig.test.setupFiles)
+        ? resolvedConfig.test.setupFiles
+        : [resolvedConfig.test.setupFiles].filter(Boolean) as string[]
+      const resolver = createResolver(import.meta.url)
+      const browserEntry = await findPath(resolver.resolve('./runtime/browser-entry')) || resolver.resolve('./runtime/browser-entry')
+      resolvedConfig.test.setupFiles.unshift(browserEntry)
+    }
+  }
+
+  return resolvedConfig
+}
+
+export interface NuxtEnvironmentOptions {
+  rootDir?: string
+  /**
+   * The starting URL for your Nuxt window environment
+   * @default 'http://localhost:3000'
+   */
+  url?: string
+  /**
+   * You can define how environment options are read when loading the Nuxt configuration.
+   */
+  dotenv?: Partial<DotenvOptions>
+  /**
+   * Configuration that will override the values in your `nuxt.config` file.
+   */
+  overrides?: NuxtConfig
+  /**
+   * The id of the root element to which the app should be mounted. Takes precedence over the id
+   * resolved from your Nuxt config, falling back to `'nuxt-test'` when neither is set.
+   * @deprecated Set `overrides.app.rootAttrs.id` (or `app.rootId` in your Nuxt config) instead
+   */
+  rootId?: string
+  /**
+   * The name of the DOM environment to use.
+   *
+   * It also needs to be installed as a dev dependency in your project.
+   * @default 'happy-dom'
+   */
+  domEnvironment?: 'happy-dom' | 'jsdom'
+
+  h3Version?: 1 | 2
+
+  mock?: {
+    intersectionObserver?: boolean
+    indexedDb?: boolean
+  }
+}
+
+/**
+ * @internal
+ */
+export interface NuxtEnvironmentResolvedOptions {
+  nuxt: NuxtEnvironmentOptions
+  nuxtRuntimeConfig?: NuxtConfig['runtimeConfig']
+  nuxtRouteRules?: NuxtConfig['routeRules']
+  nuxtAppConfig?: Pick<
+    NonNullable<NuxtConfig['app']>,
+    'rootAttrs' | 'rootTag' | 'teleportTag' | 'teleportAttrs'
+  >
+}
+
+declare module 'vitest/node' {
+  interface EnvironmentOptions {
+    nuxt?: NuxtEnvironmentOptions
+  }
+}
